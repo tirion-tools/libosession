@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
@@ -185,6 +186,14 @@ CREATE TABLE IF NOT EXISTS objects (
     object_id INTEGER PRIMARY KEY,
     name      TEXT NOT NULL
 );
+-- Source-faithful procedure / trigger / function body, fetched from
+-- sys.sql_modules.definition at capture time. The Statements grid
+-- uses (object_id, line_number) to extract the inner-EXEC text for
+-- Plan-Explorer parity.
+CREATE TABLE IF NOT EXISTS procedure_definitions (
+    object_id  INTEGER PRIMARY KEY,
+    definition TEXT NOT NULL
+);
 -- Captured rowsets per statement per version (item). One row per
 -- result set the statement emitted - a statement that produced no
 -- rows (INSERT, DECLARE) has zero rows in this table. PK includes
@@ -225,6 +234,13 @@ CREATE INDEX IF NOT EXISTS idx_waits_item_stmt
 struct File::Impl {
     sqlite3* db = nullptr;
     bool writable = false;       // true for Write / ReadWrite opens
+    // Serialises every sqlite3_step / sqlite3_exec across the SAME
+    // connection. SQLite's default thread mode permits concurrent use
+    // of distinct connections only - sharing one impl_->db across
+    // multiple writer threads (live AlwaysOn capture, pillar 5) needs
+    // application-level serialisation. Recursive so begin_transaction
+    // -> add_* -> commit nest safely on one thread.
+    mutable std::recursive_mutex mu;
     Stmt insert_plan;
     Stmt lookup_plan;
     Stmt insert_item;
@@ -349,6 +365,7 @@ File::File(File&&) noexcept = default;
 File& File::operator=(File&&) noexcept = default;
 
 int64_t File::add_plan(std::string_view plan_xml) {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     std::string hash = to_hex(fnv1a64(plan_xml));
     sqlite3_stmt* look = impl_->lookup_plan.s;
     sqlite3_reset(look);
@@ -369,6 +386,7 @@ int64_t File::add_plan(std::string_view plan_xml) {
 }
 
 void File::add_item(const ItemMeta& m) {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     sqlite3_stmt* s = impl_->insert_item.s;
     sqlite3_reset(s);
     sqlite3_bind_int  (s, 1, m.file_number);
@@ -400,6 +418,7 @@ void File::add_item(const ItemMeta& m) {
 }
 
 void File::add_statement(const Statement& st) {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     sqlite3_stmt* s = impl_->insert_stmt.s;
     sqlite3_reset(s);
     sqlite3_bind_int  (s, 1, st.item);
@@ -423,6 +442,7 @@ void File::add_statement(const Statement& st) {
 }
 
 void File::add_runtime(const RuntimeSample& r) {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     sqlite3_stmt* s = impl_->insert_rt.s;
     sqlite3_reset(s);
     sqlite3_bind_int  (s, 1, r.item);
@@ -442,6 +462,7 @@ void File::add_runtime(const RuntimeSample& r) {
 
 int64_t File::add_plan_snapshot(PlanSnapshot snap,
                                 std::string_view original_xml) {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     std::string comp = deflate_compress(original_xml);
     sqlite3_stmt* s = impl_->insert_snap.s;
     sqlite3_reset(s);
@@ -461,8 +482,9 @@ int64_t File::add_plan_snapshot(PlanSnapshot snap,
 
 namespace {
 
-// Trace-event record layout, written little-endian byte-by-byte so the
-// format is endian-independent at rest. Layout (116 bytes / record):
+// Trace-event record - two on-disk layouts coexist.
+//
+// v1 (Calliper 1.2.x): fixed 116 bytes / record, blob = N * 116 bytes.
 //   int32 trace_pos
 //   int64 ts_us, cpu_us, elapsed_us
 //   int64 udf_cpu_us, udf_elapsed_us
@@ -471,15 +493,28 @@ namespace {
 //   int64 object_id                          (sp_statement_completed)
 //   int32 nest_level, line_number
 //   int64 offset_bytes, offset_end_bytes
-// trace_pos(4) + 8 int64 metrics + 2 int64 dt + object_id(8)
-// + nest(4) + line(4) + offset(8) + offset_end(8) = 116.
-constexpr size_t kTraceRecordSize = 4 + 8 * 8 + 8 * 2 + 8 + 4 + 4 + 8 + 8;
+//
+// v2 (Calliper 1.3+): blob = 4-byte magic 'O','E','V','2' followed by
+// variable-length records. Each record holds the v1 fields above, then:
+//   int64 session_id
+//   lp_string username                       (int32 LE len + bytes)
+//   lp_string client_hostname
+//   lp_string client_app_name
+//   lp_string node_name                      (AlwaysOn pillar 5)
+// Variable-length is fine here - deserialize_trace_batch reads
+// sequentially anyway; there's no random-access by record index.
+constexpr size_t kTraceRecordSizeV1 = 4 + 8 * 8 + 8 * 2 + 8 + 4 + 4 + 8 + 8;
+constexpr char   kV2Magic[4] = {'O', 'E', 'V', '2'};
 
 void put_le32(std::string& out, uint32_t v) {
     for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>(v >> (8 * i)));
 }
 void put_le64(std::string& out, uint64_t v) {
     for (int i = 0; i < 8; ++i) out.push_back(static_cast<char>(v >> (8 * i)));
+}
+void put_trace_string(std::string& out, const std::string& s) {
+    put_le32(out, static_cast<uint32_t>(s.size()));
+    out.append(s);
 }
 uint32_t get_le32(const unsigned char* p) {
     return uint32_t(p[0])      | uint32_t(p[1]) << 8
@@ -490,10 +525,22 @@ uint64_t get_le64(const unsigned char* p) {
     for (int i = 0; i < 8; ++i) v |= uint64_t(p[i]) << (8 * i);
     return v;
 }
+bool read_trace_string(const unsigned char* p, size_t total, size_t& pos,
+                       std::string& out) {
+    if (pos + 4 > total) return false;
+    uint32_t n = get_le32(p + pos);
+    pos += 4;
+    if (pos + n > total) return false;
+    out.assign(reinterpret_cast<const char*>(p + pos), n);
+    pos += n;
+    return true;
+}
 
 std::string serialize_trace_batch(const std::vector<TraceEvent>& evs) {
     std::string out;
-    out.reserve(evs.size() * kTraceRecordSize);
+    // 116 fixed + 8 session_id + 4 strings * (4 + ~24 typical) ≈ 220
+    out.reserve(4 + evs.size() * 220);
+    out.append(kV2Magic, 4);
     for (const auto& e : evs) {
         put_le32(out, static_cast<uint32_t>(e.trace_pos));
         put_le64(out, static_cast<uint64_t>(e.ts_us));
@@ -511,18 +558,23 @@ std::string serialize_trace_batch(const std::vector<TraceEvent>& evs) {
         put_le32(out, static_cast<uint32_t>(e.line_number));
         put_le64(out, static_cast<uint64_t>(e.offset_bytes));
         put_le64(out, static_cast<uint64_t>(e.offset_end_bytes));
+        put_le64(out, static_cast<uint64_t>(e.session_id));
+        put_trace_string(out, e.username);
+        put_trace_string(out, e.client_hostname);
+        put_trace_string(out, e.client_app_name);
+        put_trace_string(out, e.node_name);
     }
     return out;
 }
 
-void deserialize_trace_batch(std::string_view raw,
-                             int item, int statement_id,
-                             std::vector<TraceEvent>& out) {
-    if (raw.empty() || raw.size() % kTraceRecordSize != 0) return;
-    const size_t n = raw.size() / kTraceRecordSize;
+void deserialize_trace_v1(std::string_view raw,
+                          int item, int statement_id,
+                          std::vector<TraceEvent>& out) {
+    if (raw.empty() || raw.size() % kTraceRecordSizeV1 != 0) return;
+    const size_t n = raw.size() / kTraceRecordSizeV1;
     out.reserve(out.size() + n);
     const unsigned char* p = reinterpret_cast<const unsigned char*>(raw.data());
-    for (size_t i = 0; i < n; ++i, p += kTraceRecordSize) {
+    for (size_t i = 0; i < n; ++i, p += kTraceRecordSizeV1) {
         TraceEvent e;
         e.item            = item;
         e.statement_id    = statement_id;
@@ -546,11 +598,67 @@ void deserialize_trace_batch(std::string_view raw,
     }
 }
 
+void deserialize_trace_v2(std::string_view raw, size_t event_count,
+                          int item, int statement_id,
+                          std::vector<TraceEvent>& out) {
+    // Caller already skipped the 4-byte magic prefix.
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(raw.data());
+    const size_t total = raw.size();
+    size_t pos = 0;
+    out.reserve(out.size() + event_count);
+    for (size_t i = 0; i < event_count; ++i) {
+        // Fixed prefix is 116 bytes; bail if the blob is truncated.
+        if (pos + kTraceRecordSizeV1 > total) return;
+        TraceEvent e;
+        e.item            = item;
+        e.statement_id    = statement_id;
+        e.trace_pos       = static_cast<int32_t>(get_le32(p + pos));
+        e.ts_us           = static_cast<int64_t>(get_le64(p + pos + 4));
+        e.cpu_us          = static_cast<int64_t>(get_le64(p + pos + 12));
+        e.elapsed_us      = static_cast<int64_t>(get_le64(p + pos + 20));
+        e.udf_cpu_us      = static_cast<int64_t>(get_le64(p + pos + 28));
+        e.udf_elapsed_us  = static_cast<int64_t>(get_le64(p + pos + 36));
+        e.reads           = static_cast<int64_t>(get_le64(p + pos + 44));
+        e.writes          = static_cast<int64_t>(get_le64(p + pos + 52));
+        e.row_count       = static_cast<int64_t>(get_le64(p + pos + 60));
+        e.start_dt_raw    = get_le64(p + pos + 68);
+        e.end_dt_raw      = get_le64(p + pos + 76);
+        e.object_id        = static_cast<int64_t>(get_le64(p + pos + 84));
+        e.nest_level       = static_cast<int32_t>(get_le32(p + pos + 92));
+        e.line_number      = static_cast<int32_t>(get_le32(p + pos + 96));
+        e.offset_bytes     = static_cast<int64_t>(get_le64(p + pos + 100));
+        e.offset_end_bytes = static_cast<int64_t>(get_le64(p + pos + 108));
+        pos += kTraceRecordSizeV1;
+        if (pos + 8 > total) return;
+        e.session_id = static_cast<int64_t>(get_le64(p + pos));
+        pos += 8;
+        if (!read_trace_string(p, total, pos, e.username))        return;
+        if (!read_trace_string(p, total, pos, e.client_hostname)) return;
+        if (!read_trace_string(p, total, pos, e.client_app_name)) return;
+        if (!read_trace_string(p, total, pos, e.node_name))       return;
+        out.push_back(std::move(e));
+    }
+}
+
+void deserialize_trace_batch(std::string_view raw, int64_t event_count,
+                             int item, int statement_id,
+                             std::vector<TraceEvent>& out) {
+    if (raw.size() >= 4 &&
+        std::memcmp(raw.data(), kV2Magic, 4) == 0) {
+        deserialize_trace_v2(raw.substr(4),
+                             static_cast<size_t>(event_count),
+                             item, statement_id, out);
+    } else {
+        deserialize_trace_v1(raw, item, statement_id, out);
+    }
+}
+
 }  // namespace
 
 void File::add_trace_events(int item_id, int statement_id,
                             const std::vector<TraceEvent>& events) {
     if (events.empty()) return;
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     std::string raw = serialize_trace_batch(events);
     std::string comp = deflate_compress(raw);
     sqlite3_stmt* s = impl_->insert_trace_stream.s;
@@ -567,6 +675,7 @@ void File::add_trace_events(int item_id, int statement_id,
 }
 
 void File::add_wait(const WaitAggregate& w) {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     sqlite3_stmt* s = impl_->insert_wait.s;
     sqlite3_reset(s);
     sqlite3_bind_int  (s, 1, w.item);
@@ -580,8 +689,43 @@ void File::add_wait(const WaitAggregate& w) {
     }
 }
 
+void File::add_procedure_definition(int64_t object_id,
+                                     std::string_view definition) {
+    if (object_id == 0 || definition.empty()) return;
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    sqlite3_stmt* s = nullptr;
+    sqlite3_prepare_v2(impl_->db,
+        "INSERT OR IGNORE INTO procedure_definitions(object_id, definition) "
+        "VALUES (?, ?)", -1, &s, nullptr);
+    if (!s) return;
+    sqlite3_bind_int64(s, 1, object_id);
+    sqlite3_bind_text (s, 2, definition.data(),
+                       static_cast<int>(definition.size()),
+                       SQLITE_TRANSIENT);
+    sqlite3_step(s);
+    sqlite3_finalize(s);
+}
+
+std::vector<std::pair<int64_t, std::string>>
+File::procedure_definitions() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    std::vector<std::pair<int64_t, std::string>> out;
+    Stmt q(impl_->db,
+        "SELECT object_id, definition FROM procedure_definitions");
+    while (sqlite3_step(q.s) == SQLITE_ROW) {
+        int64_t id = sqlite3_column_int64(q.s, 0);
+        const unsigned char* t = sqlite3_column_text(q.s, 1);
+        std::string def = t
+            ? std::string(reinterpret_cast<const char*>(t))
+            : std::string{};
+        if (id != 0 && !def.empty()) out.emplace_back(id, std::move(def));
+    }
+    return out;
+}
+
 void File::add_object_name(int64_t object_id, const std::string& name) {
     if (object_id == 0 || name.empty()) return;
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     // INSERT OR IGNORE - first writer wins. Names don't change for a
     // given object_id within a capture session.
     sqlite3_stmt* s = nullptr;
@@ -629,6 +773,7 @@ bool read_lp_string(const unsigned char* p, size_t total, size_t& pos,
 
 void File::add_result_set(const ResultSetData& rs) {
     if (rs.column_count <= 0) return;  // nothing useful to store
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     std::string cols_blob;
     cols_blob.reserve(rs.column_names.size() * 32);
     for (const auto& n : rs.column_names) put_lp_string(cols_blob, n);
@@ -671,10 +816,12 @@ void File::add_result_set(const ResultSetData& rs) {
 }
 
 void File::begin_transaction() {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     sqlite3_exec(impl_->db, "BEGIN TRANSACTION", nullptr, nullptr, nullptr);
 }
 
 void File::commit() {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     sqlite3_exec(impl_->db, "COMMIT", nullptr, nullptr, nullptr);
 }
 
@@ -686,6 +833,7 @@ std::string col_text(sqlite3_stmt* s, int c) {
 }
 
 std::vector<ItemMeta> File::items() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     std::vector<ItemMeta> out;
     Stmt q(impl_->db,
         "SELECT item_id, instance, database, login, created_utc, "
@@ -718,6 +866,7 @@ std::vector<ItemMeta> File::items() const {
 }
 
 std::vector<Statement> File::statements(int item) const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     std::vector<Statement> out;
     Stmt q(impl_->db,
         "SELECT item_id, statement_id, text, plan_id, sql_handle_hex, "
@@ -746,6 +895,7 @@ std::vector<Statement> File::statements(int item) const {
 }
 
 std::vector<RuntimeSample> File::runtime(int item, int statement_id) const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     std::vector<RuntimeSample> out;
     std::string sql =
         "SELECT item_id, statement_id, node_id, ts_us, cpu_us, elapsed_us, "
@@ -772,6 +922,7 @@ std::vector<RuntimeSample> File::runtime(int item, int statement_id) const {
 }
 
 std::vector<PlanSnapshot> File::plan_snapshots(int item) const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     std::vector<PlanSnapshot> out;
     Stmt q(impl_->db,
         "SELECT snapshot_id, item_id, snapshot_idx, plan_id, captured_us "
@@ -790,6 +941,7 @@ std::vector<PlanSnapshot> File::plan_snapshots(int item) const {
 }
 
 std::string File::plan_snapshot_xml(int64_t snapshot_id) const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     sqlite3_stmt* s = impl_->get_snap_xml.s;
     sqlite3_reset(s);
     sqlite3_bind_int64(s, 1, snapshot_id);
@@ -801,6 +953,7 @@ std::string File::plan_snapshot_xml(int64_t snapshot_id) const {
 }
 
 std::vector<TraceEvent> File::trace_events(int item, int statement_id) const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     std::vector<TraceEvent> out;
     std::string sql =
         "SELECT statement_id, event_count, events_blob FROM trace_streams "
@@ -815,17 +968,19 @@ std::vector<TraceEvent> File::trace_events(int item, int statement_id) const {
     if (statement_id >= 0) sqlite3_bind_int(q.s, 2, statement_id);
     while (sqlite3_step(q.s) == SQLITE_ROW) {
         int sid = sqlite3_column_int(q.s, 0);
+        int64_t event_count = sqlite3_column_int64(q.s, 1);
         const void* blob = sqlite3_column_blob(q.s, 2);
         int blob_size = sqlite3_column_bytes(q.s, 2);
         std::string raw = deflate_decompress(std::string_view(
             static_cast<const char*>(blob),
             static_cast<size_t>(blob_size)));
-        deserialize_trace_batch(raw, item, sid, out);
+        deserialize_trace_batch(raw, event_count, item, sid, out);
     }
     return out;
 }
 
 std::vector<WaitAggregate> File::waits(int item, int statement_id) const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     std::vector<WaitAggregate> out;
     std::string sql =
         "SELECT item_id, statement_id, wait_type, duration_ms, signal_ms "
@@ -848,6 +1003,7 @@ std::vector<WaitAggregate> File::waits(int item, int statement_id) const {
 }
 
 std::vector<std::pair<int64_t, std::string>> File::object_names() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     std::vector<std::pair<int64_t, std::string>> out;
     Stmt q(impl_->db, "SELECT object_id, name FROM objects");
     while (sqlite3_step(q.s) == SQLITE_ROW) {
@@ -860,6 +1016,7 @@ std::vector<std::pair<int64_t, std::string>> File::object_names() const {
 
 std::vector<File::ResultSetData> File::result_sets(
         int item, int statement_id) const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     std::vector<ResultSetData> out;
     std::string sql =
         "SELECT statement_id, set_idx, column_count, row_count, "
@@ -919,6 +1076,7 @@ std::vector<File::ResultSetData> File::result_sets(
 }
 
 std::string File::meta(const std::string& key) const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     sqlite3_stmt* s = impl_->get_meta.s;
     sqlite3_reset(s);
     sqlite3_bind_text(s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
@@ -929,6 +1087,7 @@ std::string File::meta(const std::string& key) const {
 }
 
 void File::set_meta(const std::string& key, const std::string& value) {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     sqlite3_stmt* s = impl_->set_meta.s;
     sqlite3_reset(s);
     sqlite3_bind_text(s, 1, key.c_str(),   -1, SQLITE_TRANSIENT);

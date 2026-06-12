@@ -22,7 +22,14 @@ namespace osession {
 // Readers consult meta('format_version') and decide whether they can
 // handle the file (forward-compatible reads on the same major version,
 // hard fail on a newer major, soft warn on a newer minor).
-inline constexpr int kFormatVersion = 1;
+//
+// v2 (Calliper 1.3) adds per-event identity to trace_streams: each
+// event now carries username / client_hostname / client_app_name /
+// node_name / session_id. The trace_streams.events_blob format gains
+// a 'OEV2' magic header; v1 readers see a malformed record-size and
+// return empty trace_events. items / statements / runtime / waits
+// stay column-compatible across the bump.
+inline constexpr int kFormatVersion = 2;
 
 class Error : public std::runtime_error {
 public:
@@ -130,12 +137,21 @@ struct TraceEvent {
     uint64_t end_dt_raw   = 0;
     // Provenance fields from sp_statement_completed (live XE capture)
     // or TraceRowEx (pesession). object_id resolves to "schema.name"
-    // via the `objects` side-table - keeps this blob fixed-size.
+    // via the `objects` side-table.
     int64_t object_id        = 0;
     int32_t nest_level       = 0;
     int32_t line_number      = 0;
     int64_t offset_bytes     = 0;
     int64_t offset_end_bytes = 0;
+    // Per-event identity, added in libosession v2 (Calliper 1.3).
+    // Empty on v1 files (the reader leaves them default). node_name is
+    // the AlwaysOn replica that observed the event - populated by the
+    // AlwaysOn capture path (pillar 5); empty on single-node captures.
+    std::string username;
+    std::string client_hostname;
+    std::string client_app_name;
+    std::string node_name;
+    int64_t session_id = 0;
 };
 
 class File {
@@ -180,6 +196,14 @@ public:
     // safe to call repeatedly with the same id (first writer wins).
     void add_object_name(int64_t object_id, const std::string& name);
 
+    // Stores the sys.sql_modules.definition body for a procedure /
+    // trigger / function. Used by the Statements grid to surface
+    // source-faithful inner-EXEC text (Plan Explorer parity, v1.3).
+    // Idempotent: subsequent calls with the same object_id are
+    // ignored so capture-time fetches don't fight each other.
+    void add_procedure_definition(int64_t object_id,
+                                   std::string_view definition);
+
     // One captured result set, written per (item, statement, set_idx).
     // `rows` is row-major flat: rows[r*column_count + c]. NULL cells
     // are currently stored as empty strings - the on-disk format
@@ -216,6 +240,11 @@ public:
 
     // (object_id -> "schema.name") map written by add_object_name.
     std::vector<std::pair<int64_t, std::string>> object_names() const;
+
+    // (object_id -> sys.sql_modules.definition) map. The Statements
+    // grid uses these to swap placeholder inner-EXEC labels for the
+    // actual source line at the captured line_number.
+    std::vector<std::pair<int64_t, std::string>> procedure_definitions() const;
 
     // All captured rowsets for an item, optionally filtered to one
     // statement. Returns them sorted by (statement_id, set_idx) so

@@ -53,7 +53,13 @@ endif()
 if(OSESSION_BUILD_TESTS)
     enable_testing()
     add_executable(osession_test_basic tests/test_basic.cpp)
-    target_link_libraries(osession_test_basic PRIVATE osession)
+    # SQLite + miniz link is for the v1-format back-compat subtest,
+    # which injects a pre-v2 trace blob directly into trace_streams so
+    # the v1 deserializer path stays covered after format-v2 lands.
+    target_link_libraries(osession_test_basic
+        PRIVATE osession SQLite::SQLite3 miniz)
+    target_include_directories(osession_test_basic
+        PRIVATE third_party/miniz)
     add_test(NAME osession_round_trip
              COMMAND osession_test_basic)
 endif()
