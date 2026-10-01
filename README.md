@@ -5,7 +5,7 @@ Compact, queryable container for SQL Server plan / runtime capture data. A `.ose
 Replaces `.pesession`'s NRBF blobs with:
 
 - **Plan-XML dedup** by hash. Long captures that snapshot the same plan repeatedly collapse to one row in `plans`.
-- **Lossless round-trip.** Every captured `<ShowPlanXML>` block is preserved byte-exact in `plan_snapshots.original_xml` (deflated), so re-emitting the source `.pesession` is possible without information loss.
+- **Byte-exact plan snapshots.** Every captured `<ShowPlanXML>` block is preserved in `plan_snapshots.original_xml` (deflated), independently of plan-shape deduplication.
 - **Indexed rows** for items / statements / runtime samples / waits via SQLite. Random access on `(item, statement)` is O(log n) instead of "stream-parse the whole NRBF blob".
 - **deflate-compressed payloads** (plan XML, trace-event blobs, result rowsets) via vendored miniz.
 - **WAL mode** so live capture can stream rows in without rewriting the file.
@@ -35,8 +35,17 @@ Mirrors pesession's `Intercerve.SqlServer.ConnectionParameters`: `instance`, `da
 ### Call-chain provenance on `statements`
 `parent_object_id` (sys.objects.object_id of the emitting module), `nest_level`, `object_name`, `line_number`, `source_offset`. Enables "at: schema.proc, Line: N, Nest Level: M, Start Offset: X" call-chain display the same way SQL Sentry shows it.
 
+Format 3 also stores `trace_id`, `handle_sequence_id`, `snapshot_idx`,
+`plan_statement_index` and `parent_statement_id`, all defaulting to `-1`.
+The parent is another statement's ID in the same item, not a SQL object ID.
+The snapshot/index pair identifies the exact parsed XML statement; `plan_id`
+alone is a deduplicated shape and cannot identify a captured invocation.
+Writers may leave these additive fields unknown; existing capture producers
+continue to work without inventing identity or positional correspondence.
+
 ### TraceEvent record layout (`trace_streams.events_blob`)
-116-byte fixed records, little-endian, miniz-deflated:
+All records are little-endian and the complete blob is miniz-deflated.
+Legacy v1 blobs contain fixed 116-byte records with no header:
 
 ```
 int32  trace_pos
@@ -48,6 +57,36 @@ int64  object_id                    (sp_statement_completed.object_id)
 int32  nest_level line_number
 int64  offset_bytes offset_end_bytes
 ```
+
+V2 blobs start with `OEV2`. Each record contains the v1 fields, then `int64
+session_id` and four UTF-8 strings (`username`, `client_hostname`,
+`client_app_name`, `node_name`), each prefixed by a little-endian `uint32`
+byte length. V3 blobs use `OEV3` and append `int64 trace_id`, followed by
+`int32 handle_sequence_id`, `int32 request_id`, `int32 trace_server_id`
+to each complete v2 record. The added fields default to `-1` on v1/v2 reads.
+V4 writers use `OEV4` and append `uint64 captured_start_dt_raw` and
+`uint64 captured_end_dt_raw` to each complete v3 record. These retain the
+original TraceRow `StartTime` / `EndTime` DateTime bits independently from
+canonical `start_dt_raw` / `end_dt_raw` (`StartTimeUtc` / `EndTimeUtc`).
+The captured clock is for display only: no timezone conversion or inferred
+offset is applied. Zero means unavailable, including on v1/v2/v3 reads;
+consumers should label a UTC display fallback rather than guess local time.
+`trace_pos` preserves source ordering only; it is not a statement join key.
+
+### Migration
+
+`kFormatVersion` is 5. Read-only opens do not alter old schemas: missing
+statement identity/mapping columns are projected as `-1`. All three older event
+layouts remain readable with unavailable captured clocks. Writable opens add
+missing identity columns with `DEFAULT -1` and the nullable per-item `comments`
+column, then stamp format version 5. Absent comments in older conversions remain
+`std::nullopt`; an empty string means the capture had no comment.
+Existing trace blobs are not rewritten and can coexist with new OEV4 blobs.
+Version 5 does not change the OEV4 event layout; pre-OEV4 readers cannot decode it.
+
+`osession_round_trip` covers identity, exact statement correspondence, independent
+UTC/captured-clock round trips, legacy v1/v2/v3 event decoding, old-schema
+read-only defaults and writable migration with mixed old/new trace blobs.
 
 ### Result-set blobs (`statement_results.rows_blob`)
 Length-prefixed UTF-8 cells, row-major, miniz-deflated. `int32 -1` is reserved for NULL; writers don't emit it yet (NULL stored as empty string today).
@@ -125,7 +164,7 @@ All readers accept an optional `statement_id` filter so a UI can fetch just the 
 
 ## Status
 
-1.0. Schema is stable. Files carry `format_version` in `meta` so readers can check compatibility (`osession::kFormatVersion` in C++).
+Format 3. Files carry `format_version` in `meta` (`osession::kFormatVersion` in C++); see the migration rules above.
 
 ## License
 

@@ -21,6 +21,10 @@
 } while (0)
 
 int main() {
+    constexpr uint64_t utc_start = (uint64_t(1) << 62) | 637000000000000000ULL;
+    constexpr uint64_t utc_end = utc_start + 2000000;
+    constexpr uint64_t captured_start = (uint64_t(2) << 62) | 637000198000000000ULL;
+    constexpr uint64_t captured_end = (uint64_t(3) << 62) | 637000198002000000ULL;
     auto path = std::filesystem::temp_directory_path() / "osession_test.osession";
     std::filesystem::remove(path);
 
@@ -57,6 +61,11 @@ int main() {
         s.text = "SELECT * FROM t";
         s.plan_id = pa1;
         s.plan_hash = "abc123";
+        s.trace_id = 9001;
+        s.handle_sequence_id = 17;
+        s.snapshot_idx = 1;
+        s.plan_statement_index = 2;
+        s.parent_statement_id = 8;
         f.add_statement(s);
 
         osession::RuntimeSample r;
@@ -112,6 +121,15 @@ int main() {
             ev.client_app_name = "SSMS 19.3";
             ev.node_name       = "NODE-A";
             ev.session_id      = 87;
+            ev.trace_id = 9001;
+            ev.handle_sequence_id = 17;
+            ev.request_id = 4;
+            ev.trace_server_id = 3;
+            ev.offset_end_bytes = 140;
+            ev.start_dt_raw = utc_start;
+            ev.end_dt_raw = utc_end;
+            ev.captured_start_dt_raw = captured_start;
+            ev.captured_end_dt_raw = captured_end;
             evs.push_back(ev);
             ev = {};
             ev.trace_pos = 1;
@@ -119,6 +137,8 @@ int main() {
             ev.elapsed_us = 300;
             ev.reads = 20;
             ev.row_count = 1;
+            ev.start_dt_raw = utc_start + 10000000;
+            ev.end_dt_raw = utc_end + 10000000;
             evs.push_back(ev);
         }
         f.add_trace_events(1, 1, evs);
@@ -129,7 +149,7 @@ int main() {
     // ── Read
     {
         osession::File f(path.string(), osession::File::Mode::Read);
-        CHECK(f.meta("format_version") == "2");
+        CHECK(f.meta("format_version") == std::to_string(osession::kFormatVersion));
         CHECK(f.meta("source_pesession") == "/tmp/test.pesession");
 
         auto items = f.items();
@@ -144,6 +164,11 @@ int main() {
         CHECK(stmts[0].statement_id == 1);
         CHECK(stmts[0].text == "SELECT * FROM t");
         CHECK(stmts[0].plan_id > 0);
+        CHECK(stmts[0].trace_id == 9001);
+        CHECK(stmts[0].handle_sequence_id == 17);
+        CHECK(stmts[0].snapshot_idx == 1);
+        CHECK(stmts[0].plan_statement_index == 2);
+        CHECK(stmts[0].parent_statement_id == 8);
 
         auto rt = f.runtime(1, 1);
         CHECK(rt.size() == 1);
@@ -177,18 +202,32 @@ int main() {
         CHECK(events[0].client_app_name == "SSMS 19.3");
         CHECK(events[0].node_name == "NODE-A");
         CHECK(events[0].session_id == 87);
+        CHECK(events[0].trace_id == 9001);
+        CHECK(events[0].handle_sequence_id == 17);
+        CHECK(events[0].request_id == 4);
+        CHECK(events[0].trace_server_id == 3);
+        CHECK(events[0].offset_end_bytes == 140);
+        CHECK(events[0].start_dt_raw == utc_start);
+        CHECK(events[0].end_dt_raw == utc_end);
+        CHECK(events[0].captured_start_dt_raw == captured_start);
+        CHECK(events[0].captured_end_dt_raw == captured_end);
         CHECK(events[1].trace_pos == 1);
         CHECK(events[1].cpu_us == 150);
         CHECK(events[1].username.empty());
         CHECK(events[1].session_id == 0);
+        CHECK(events[1].trace_id == -1);
+        CHECK(events[1].handle_sequence_id == -1);
+        CHECK(events[1].request_id == -1);
+        CHECK(events[1].trace_server_id == -1);
+        CHECK(events[1].start_dt_raw == utc_start + 10000000);
+        CHECK(events[1].end_dt_raw == utc_end + 10000000);
+        CHECK(events[1].captured_start_dt_raw == 0);
+        CHECK(events[1].captured_end_dt_raw == 0);
     }
 
-    // ── v1-format back-compat: write a fresh osession, then overwrite
-    //    its single trace_streams blob with a hand-built pre-v2 record
-    //    layout (116 bytes, no 'OEV2' magic). Open via osession::File
-    //    and verify the v1 deserializer returns the event with the
-    //    legacy fields intact and the new v1.3 identity fields empty.
-    {
+    // Legacy schemas and all previous event layouts remain readable with
+    // unavailable captured clocks. Writable reopening migrates additively.
+    for (int version : {1, 2, 3}) {
         auto v1_path = std::filesystem::temp_directory_path() /
                         "osession_test_v1compat.osession";
         std::filesystem::remove(v1_path);
@@ -233,14 +272,28 @@ int main() {
         put_le64(raw_v1, 333u);                         // reads
         put_le64(raw_v1, 0u);                           // writes
         put_le64(raw_v1, 7u);                           // row_count
-        put_le64(raw_v1, 0u);                           // start_dt_raw
-        put_le64(raw_v1, 0u);                           // end_dt_raw
+        put_le64(raw_v1, utc_start);                    // start_dt_raw
+        put_le64(raw_v1, utc_end);                      // end_dt_raw
         put_le64(raw_v1, 987654u);                      // object_id
         put_le32(raw_v1, 2u);                           // nest_level
         put_le32(raw_v1, 15u);                          // line_number
         put_le64(raw_v1, 5536u);                        // offset_bytes
         put_le64(raw_v1, 5636u);                        // offset_end_bytes
         CHECK(raw_v1.size() == 116);
+        if (version >= 2) {
+            raw_v1.insert(0, version == 2 ? "OEV2" : "OEV3");
+            put_le64(raw_v1, 87);
+            for (const std::string identity : {"legacy-user", "host", "app", "node"}) {
+                put_le32(raw_v1, static_cast<uint32_t>(identity.size()));
+                raw_v1 += identity;
+            }
+        }
+        if (version >= 3) {
+            put_le64(raw_v1, 9001);
+            put_le32(raw_v1, 17);
+            put_le32(raw_v1, 4);
+            put_le32(raw_v1, 3);
+        }
         // Deflate the v1 record - the reader unconditionally
         // decompresses the blob, regardless of which layout it holds.
         size_t comp_size = 0;
@@ -250,6 +303,24 @@ int main() {
         CHECK(comp != nullptr);
         sqlite3* sdb = nullptr;
         CHECK(sqlite3_open(v1_path.string().c_str(), &sdb) == SQLITE_OK);
+        if (version < 3) CHECK(sqlite3_exec(sdb,
+            "ALTER TABLE statements RENAME TO statements_new;"
+            "CREATE TABLE statements AS SELECT item_id,statement_id,text,plan_id,"
+            "sql_handle_hex,plan_handle_hex,query_hash,plan_hash,parent_object_id,"
+            "nest_level,object_name,line_number,source_offset FROM statements_new;"
+            "DROP TABLE statements_new;",
+            nullptr, nullptr, nullptr) == SQLITE_OK);
+        if (version == 3) CHECK(sqlite3_exec(sdb,
+            "CREATE TABLE old_items (item_id INTEGER PRIMARY KEY, instance TEXT,"
+            "database TEXT,login TEXT,created_utc TEXT,total_time TEXT,actual_rows INTEGER,"
+            "plan_type TEXT,batch_text TEXT,index_analyzer_gz BLOB,auth_type TEXT,server_version TEXT);"
+            "INSERT INTO old_items SELECT item_id,instance,database,login,created_utc,"
+            "total_time,actual_rows,plan_type,batch_text,index_analyzer_gz,auth_type,server_version FROM items;"
+            "DROP TABLE items; ALTER TABLE old_items RENAME TO items;",
+            nullptr, nullptr, nullptr) == SQLITE_OK);
+        const std::string old_version =
+            "UPDATE meta SET value='" + std::to_string(version) + "' WHERE key='format_version';";
+        CHECK(sqlite3_exec(sdb, old_version.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
         sqlite3_stmt* upd = nullptr;
         sqlite3_prepare_v2(sdb,
             "UPDATE trace_streams SET event_count = ?, events_blob = ?",
@@ -262,10 +333,19 @@ int main() {
         sqlite3_close(sdb);
         mz_free(comp);
 
-        // Round-trip via the public API. The reader detects no 'OEV2'
-        // magic and dispatches to deserialize_trace_v1.
-        osession::File f(v1_path.string(),
-                          osession::File::Mode::Read);
+        {
+        osession::File f(v1_path.string(), osession::File::Mode::Read);
+        if (version == 3) {
+            CHECK(!f.items()[0].comments.has_value());
+        }
+        const auto statements = f.statements(1);
+        CHECK(statements.size() == 1);
+        CHECK(statements[0].text == "SELECT 1");
+        CHECK(statements[0].trace_id == -1);
+        CHECK(statements[0].handle_sequence_id == -1);
+        CHECK(statements[0].snapshot_idx == -1);
+        CHECK(statements[0].plan_statement_index == -1);
+        CHECK(statements[0].parent_statement_id == -1);
         auto events = f.trace_events(1, 1);
         CHECK(events.size() == 1);
         CHECK(events[0].trace_pos == 42);
@@ -278,13 +358,64 @@ int main() {
         CHECK(events[0].line_number == 15);
         CHECK(events[0].offset_bytes == 5536);
         CHECK(events[0].offset_end_bytes == 5636);
-        // v1 blobs predate the identity actions - new fields stay
-        // default-empty under the v1 deserializer.
-        CHECK(events[0].username.empty());
-        CHECK(events[0].client_hostname.empty());
-        CHECK(events[0].client_app_name.empty());
-        CHECK(events[0].node_name.empty());
-        CHECK(events[0].session_id == 0);
+        CHECK(events[0].trace_id == (version >= 3 ? 9001 : -1));
+        CHECK(events[0].handle_sequence_id == (version >= 3 ? 17 : -1));
+        CHECK(events[0].request_id == (version >= 3 ? 4 : -1));
+        CHECK(events[0].trace_server_id == (version >= 3 ? 3 : -1));
+        CHECK(events[0].start_dt_raw == utc_start);
+        CHECK(events[0].end_dt_raw == utc_end);
+        CHECK(events[0].captured_start_dt_raw == 0);
+        CHECK(events[0].captured_end_dt_raw == 0);
+        CHECK(events[0].username == (version == 1 ? "" : "legacy-user"));
+        CHECK(events[0].client_hostname == (version == 1 ? "" : "host"));
+        CHECK(events[0].client_app_name == (version == 1 ? "" : "app"));
+        CHECK(events[0].node_name == (version == 1 ? "" : "node"));
+        CHECK(events[0].session_id == (version == 1 ? 0 : 87));
+        CHECK(f.meta("format_version") == std::to_string(version)); // Read did not migrate.
+        }
+        {
+            osession::File f(v1_path.string(), osession::File::Mode::ReadWrite);
+            auto statements = f.statements(1);
+            CHECK(statements[0].trace_id == -1);
+            CHECK(f.trace_events(1, 1)[0].cpu_us == 111);
+            statements[0].statement_id = 2;
+            statements[0].trace_id = 42;
+            statements[0].parent_statement_id = 1;
+            f.add_statement(statements[0]);
+            auto event = f.trace_events(1, 1)[0];
+            event.captured_start_dt_raw = captured_start;
+            event.captured_end_dt_raw = captured_end;
+            f.add_trace_events(1, 2, {event});
+            if (version == 3) {
+                auto item = f.items()[0];
+                CHECK(!item.comments.has_value());
+                item.comments = "Capture notes\nSecond line: <review> & timing";
+                f.add_item(item);
+            }
+            CHECK(f.meta("format_version") == std::to_string(osession::kFormatVersion));
+        }
+        {
+            osession::File f(v1_path.string(), osession::File::Mode::Read);
+            if (version == 3) {
+                CHECK(f.items()[0].comments ==
+                      std::optional<std::string>("Capture notes\nSecond line: <review> & timing"));
+            }
+            auto statements = f.statements(1);
+            CHECK(statements.size() == 2);
+            CHECK(statements[1].trace_id == 42);
+            CHECK(statements[1].parent_statement_id == 1);
+            const auto legacy = f.trace_events(1, 1);
+            const auto current = f.trace_events(1, 2);
+            CHECK(legacy.size() == 1 && current.size() == 1);
+            CHECK(legacy[0].start_dt_raw == utc_start);
+            CHECK(legacy[0].end_dt_raw == utc_end);
+            CHECK(legacy[0].captured_start_dt_raw == 0);
+            CHECK(legacy[0].captured_end_dt_raw == 0);
+            CHECK(current[0].start_dt_raw == utc_start);
+            CHECK(current[0].end_dt_raw == utc_end);
+            CHECK(current[0].captured_start_dt_raw == captured_start);
+            CHECK(current[0].captured_end_dt_raw == captured_end);
+        }
         std::filesystem::remove(v1_path);
     }
 

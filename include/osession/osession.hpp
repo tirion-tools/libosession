@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -23,13 +24,10 @@ namespace osession {
 // handle the file (forward-compatible reads on the same major version,
 // hard fail on a newer major, soft warn on a newer minor).
 //
-// v2 (Calliper 1.3) adds per-event identity to trace_streams: each
-// event now carries username / client_hostname / client_app_name /
-// node_name / session_id. The trace_streams.events_blob format gains
-// a 'OEV2' magic header; v1 readers see a malformed record-size and
-// return empty trace_events. items / statements / runtime / waits
-// stay column-compatible across the bump.
-inline constexpr int kFormatVersion = 2;
+// v5 adds nullable per-item comments. NULL means unavailable (including older
+// conversions), while an empty string means captured with no comments.
+// OEV4 capture-clock streams are unchanged; v1/v2/v3 events remain readable.
+inline constexpr int kFormatVersion = 5;
 
 class Error : public std::runtime_error {
 public:
@@ -48,6 +46,7 @@ struct ItemMeta {
     std::string login;
     std::string created_utc;
     std::string total_time;
+    std::optional<std::string> comments;
     int64_t actual_rows = 0;
     char plan_type = '?';
     std::string batch_text;
@@ -76,6 +75,11 @@ struct Statement {
     std::string object_name;
     int     line_number = 0;
     int64_t source_offset = 0;
+    int64_t trace_id = -1;
+    int handle_sequence_id = -1;
+    int snapshot_idx = -1;
+    int plan_statement_index = -1;
+    int parent_statement_id = -1; // statement_id within this item, not object_id
 };
 
 struct RuntimeSample {
@@ -113,10 +117,7 @@ struct PlanSnapshot {
 // verbatim so per-execution analysis is possible; consumers can
 // aggregate to per-statement at read time.
 //
-// trace_pos is the event's position in its source item's trace stream,
-// preserved so positional-fallback attribution (when PlanHandle didn't
-// resolve to a statement) survives the round-trip into per-statement
-// blobs.
+// trace_pos preserves source ordering, never statement attribution.
 struct TraceEvent {
     int item = 0;
     int statement_id = -1;
@@ -129,12 +130,15 @@ struct TraceEvent {
     int64_t reads = 0;
     int64_t writes = 0;
     int64_t row_count = 0;
-    // Raw .NET DateTime bits from the source TraceRowEx (StartTimeUtc /
-    // EndTimeUtc). Top 2 bits are the DateTimeKind, lower 62 are Ticks
-    // (100ns since year 1). 0 = not captured. Stored as raw bits so
-    // every consumer applies the same conversion.
+    // Canonical StartTimeUtc / EndTimeUtc from TraceRowEx. Top 2 bits
+    // are DateTimeKind, lower 62 are ticks (100ns since year 1).
+    // 0 = unavailable. Used for correlation and ordering.
     uint64_t start_dt_raw = 0;
     uint64_t end_dt_raw   = 0;
+    // Original TraceRow StartTime / EndTime, retained bit-for-bit for
+    // display without timezone reinterpretation. 0 = unavailable.
+    uint64_t captured_start_dt_raw = 0;
+    uint64_t captured_end_dt_raw = 0;
     // Provenance fields from sp_statement_completed (live XE capture)
     // or TraceRowEx (pesession). object_id resolves to "schema.name"
     // via the `objects` side-table.
@@ -152,6 +156,10 @@ struct TraceEvent {
     std::string client_app_name;
     std::string node_name;
     int64_t session_id = 0;
+    int64_t trace_id = -1;
+    int handle_sequence_id = -1;
+    int request_id = -1;
+    int trace_server_id = -1;
 };
 
 class File {
