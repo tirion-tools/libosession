@@ -84,6 +84,11 @@ column, then stamp format version 5. Absent comments in older conversions remain
 Existing trace blobs are not rewritten and can coexist with new OEV4 blobs.
 Version 5 does not change the OEV4 event layout; pre-OEV4 readers cannot decode it.
 
+Older captures may also lack the optional `procedure_definitions` table.
+`procedure_definitions()` returns an empty collection in that case without
+changing the file. A present table is read normally; malformed tables still
+raise an error. Writable opens create the table through the normal schema setup.
+
 `osession_round_trip` covers identity, exact statement correspondence, independent
 UTC/captured-clock round trips, legacy v1/v2/v3 event decoding, old-schema
 read-only defaults and writable migration with mixed old/new trace blobs.

@@ -25,6 +25,8 @@ int main() {
     constexpr uint64_t utc_end = utc_start + 2000000;
     constexpr uint64_t captured_start = (uint64_t(2) << 62) | 637000198000000000ULL;
     constexpr uint64_t captured_end = (uint64_t(3) << 62) | 637000198002000000ULL;
+    const std::string procedure_definition =
+        "CREATE PROCEDURE dbo.test AS\nSELECT 1;";
     auto path = std::filesystem::temp_directory_path() / "osession_test.osession";
     std::filesystem::remove(path);
 
@@ -237,6 +239,7 @@ int main() {
         {
             osession::File f(v1_path.string(),
                               osession::File::Mode::Write);
+            f.add_procedure_definition(987654, procedure_definition);
             osession::ItemMeta m;
             m.file_number = 1;
             f.add_item(m);
@@ -318,6 +321,9 @@ int main() {
             "total_time,actual_rows,plan_type,batch_text,index_analyzer_gz,auth_type,server_version FROM items;"
             "DROP TABLE items; ALTER TABLE old_items RENAME TO items;",
             nullptr, nullptr, nullptr) == SQLITE_OK);
+        if (version == 1) CHECK(sqlite3_exec(sdb,
+            "DROP TABLE procedure_definitions;",
+            nullptr, nullptr, nullptr) == SQLITE_OK);
         const std::string old_version =
             "UPDATE meta SET value='" + std::to_string(version) + "' WHERE key='format_version';";
         CHECK(sqlite3_exec(sdb, old_version.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
@@ -335,6 +341,14 @@ int main() {
 
         {
         osession::File f(v1_path.string(), osession::File::Mode::Read);
+        const auto definitions = f.procedure_definitions();
+        if (version == 1) {
+            CHECK(definitions.empty());
+        } else {
+            CHECK(definitions.size() == 1);
+            CHECK(definitions[0].first == 987654);
+            CHECK(definitions[0].second == procedure_definition);
+        }
         if (version == 3) {
             CHECK(!f.items()[0].comments.has_value());
         }
@@ -375,6 +389,7 @@ int main() {
         }
         {
             osession::File f(v1_path.string(), osession::File::Mode::ReadWrite);
+            f.add_procedure_definition(987654, procedure_definition);
             auto statements = f.statements(1);
             CHECK(statements[0].trace_id == -1);
             CHECK(f.trace_events(1, 1)[0].cpu_us == 111);
@@ -396,6 +411,10 @@ int main() {
         }
         {
             osession::File f(v1_path.string(), osession::File::Mode::Read);
+            const auto definitions = f.procedure_definitions();
+            CHECK(definitions.size() == 1);
+            CHECK(definitions[0].first == 987654);
+            CHECK(definitions[0].second == procedure_definition);
             if (version == 3) {
                 CHECK(f.items()[0].comments ==
                       std::optional<std::string>("Capture notes\nSecond line: <review> & timing"));
@@ -417,6 +436,25 @@ int main() {
             CHECK(current[0].captured_end_dt_raw == captured_end);
         }
         std::filesystem::remove(v1_path);
+    }
+
+    // A present but malformed metadata table is not an old-schema absence.
+    {
+        sqlite3* sdb = nullptr;
+        CHECK(sqlite3_open(path.string().c_str(), &sdb) == SQLITE_OK);
+        CHECK(sqlite3_exec(sdb,
+            "DROP TABLE procedure_definitions;"
+            "CREATE TABLE procedure_definitions(object_id INTEGER PRIMARY KEY);",
+            nullptr, nullptr, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_close(sdb) == SQLITE_OK);
+        osession::File f(path.string(), osession::File::Mode::Read);
+        bool rejected = false;
+        try {
+            f.procedure_definitions();
+        } catch (const osession::Error&) {
+            rejected = true;
+        }
+        CHECK(rejected);
     }
 
     std::filesystem::remove(path);

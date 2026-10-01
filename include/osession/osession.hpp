@@ -252,6 +252,8 @@ public:
     // (object_id -> sys.sql_modules.definition) map. The Statements
     // grid uses these to swap placeholder inner-EXEC labels for the
     // actual source line at the captured line_number.
+    // Empty for older captures without the optional definition table;
+    // reading does not create the table or migrate the capture.
     std::vector<std::pair<int64_t, std::string>> procedure_definitions() const;
 
     // All captured rowsets for an item, optionally filtered to one

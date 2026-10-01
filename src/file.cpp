@@ -242,6 +242,7 @@ struct File::Impl {
     bool writable = false;       // true for Write / ReadWrite opens
     std::string statement_identity_columns;
     bool has_item_comments = false;
+    bool has_procedure_definitions = false;
     // Serialises every sqlite3_step / sqlite3_exec across the SAME
     // connection. SQLite's default thread mode permits concurrent use
     // of distinct connections only - sharing one impl_->db across
@@ -372,6 +373,16 @@ File::File(const std::string& path, Mode mode)
                 throw Error(std::string("item migration: ") + sqlite3_errmsg(impl_->db));
             impl_->has_item_comments = true;
         }
+    }
+    {
+        Stmt table(impl_->db,
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'procedure_definitions'");
+        const int result = sqlite3_step(table.s);
+        if (result != SQLITE_ROW && result != SQLITE_DONE)
+            throw Error(std::string("procedure definitions schema: ") +
+                        sqlite3_errmsg(impl_->db));
+        impl_->has_procedure_definitions = (result == SQLITE_ROW);
     }
     if (impl_->writable) {
         const std::string sql = "INSERT OR REPLACE INTO meta(key,value) VALUES "
@@ -807,6 +818,9 @@ void File::add_procedure_definition(int64_t object_id,
 std::vector<std::pair<int64_t, std::string>>
 File::procedure_definitions() const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    // Earlier captures predate this optional table. Do not migrate a
+    // read-only capture, or suppress errors in a table that is present.
+    if (!impl_->has_procedure_definitions) return {};
     std::vector<std::pair<int64_t, std::string>> out;
     Stmt q(impl_->db,
         "SELECT object_id, definition FROM procedure_definitions");
