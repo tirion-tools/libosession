@@ -17,7 +17,7 @@ Replaces `.pesession`'s NRBF blobs with:
 | table               | role                                                                                       |
 |---------------------|--------------------------------------------------------------------------------------------|
 | `meta`              | key/value: `app` marker, `format_version`, source path, capture time stamps                |
-| `plans`             | deduped plan-shape index keyed by FNV-1a 64-bit hash of the normalized text                |
+| `plans`             | deduped plan-shape index keyed by FNV-1a 64-bit hash of the normalized shape (see below)    |
 | `plan_snapshots`    | byte-exact original `<ShowPlanXML>` per item (deflated). FK → `plans.plan_id`              |
 | `items`             | one row per session item / per Get-Actual-Plan "version". Identity + auth + server version |
 | `statements`        | `(item, statement_id)`: text, plan FK, hashes, **call-chain provenance**                   |
@@ -43,9 +43,29 @@ alone is a deduplicated shape and cannot identify a captured invocation.
 Writers may leave these additive fields unknown; existing capture producers
 continue to work without inventing identity or positional correspondence.
 
+Format 6 extends runtime rows with `has_details`, logical/physical reads,
+read-aheads, scan/rebind counts, UDF CPU/elapsed microseconds, independent UTC
+and captured-clock DateTime bits, and the physical operator label. Older rows
+default to `has_details=false`; consumers must not treat unavailable detail
+as a newly captured zero. Node samples (`node_id >= 0`) remain separate from
+statement aggregates (`node_id == -1`).
+
+### Plan-shape dedup (`plans`)
+`File::add_plan()` takes the raw `<ShowPlanXML>` and owns the shape rule:
+it strips `RunTimeInformation`, `QueryTimeStats`, `WaitStats` and
+`MemoryGrantInfo` elements and blanks the `StatementId`, `StatementCompId`,
+`RetrievedFromCache`, `ParameterRuntimeValue`, `CompileTime` and `CompileCPU`
+attribute values, then dedups on the FNV-1a hash of that text. The rule and
+hash are byte-identical to every earlier writer's, so new captures dedup
+against old files; `osession_round_trip` checks this against a verbatim copy
+of the old normalizer.
+
 ### TraceEvent record layout (`trace_streams.events_blob`)
 All records are little-endian and the complete blob is miniz-deflated.
-Legacy v1 blobs contain fixed 116-byte records with no header:
+`encode_trace_blob()` / `decode_trace_blob()` are the codec for the
+uncompressed bytes; SQLite-level consumers (the Calliper anonymizer) use them
+instead of their own byte offsets. Legacy v1 blobs contain fixed 116-byte
+records with no header:
 
 ```
 int32  trace_pos
@@ -75,26 +95,67 @@ consumers should label a UTC display fallback rather than guess local time.
 
 ### Migration
 
-`kFormatVersion` is 5. Read-only opens do not alter old schemas: missing
-statement identity/mapping columns are projected as `-1`. All three older event
-layouts remain readable with unavailable captured clocks. Writable opens add
-missing identity columns with `DEFAULT -1` and the nullable per-item `comments`
-column, then stamp format version 5. Absent comments in older conversions remain
-`std::nullopt`; an empty string means the capture had no comment.
-Existing trace blobs are not rewritten and can coexist with new OEV4 blobs.
-Version 5 does not change the OEV4 event layout; pre-OEV4 readers cannot decode it.
+`kFormatVersion` is 6. `File::open_read` does not alter old schemas: missing
+statement identity/mapping columns are projected as `-1`, and missing runtime
+detail columns as zero/empty with `has_details=false`. All older event layouts
+remain readable. `File::open_migrated` adds missing columns and tables and
+stamps format version 6; `File::create` makes a new file and refuses a path
+that already holds a database. Every open and `update_meta()` refuse a file
+whose `format_version` is newer than `kFormatVersion` or not a version number
+(`is_supported_format_version()`); a file without the row is format 1.
+Absent comments in older conversions remain `std::nullopt`; an empty string
+means the capture had no comment. Existing trace blobs are not rewritten and
+can coexist with OEV4 blobs. Versions 5 and 6 retain the OEV4 layout;
+pre-OEV4 readers cannot decode it. OEV2+ writers append one zero byte when a
+blob would otherwise be a multiple of the 116-byte v1 record size: pre-version
+readers then return no events instead of misreading v1 records. Decoding is
+strict: an unknown `OEV` version, a truncated record, bytes after the last
+record (other than that pad) or an `event_count` that does not match the blob
+raise `osession::Error`; no partial event list is returned.
 
 Older captures may also lack the optional `procedure_definitions` table.
 `procedure_definitions()` returns an empty collection in that case without
 changing the file. A present table is read normally; malformed tables still
-raise an error. Writable opens create the table through the normal schema setup.
+raise an error. `open_migrated` creates the table through the normal schema
+setup. `schema_catalogue()` lists every table and column a current writer
+creates, marking the parts older formats may lack as `optional`.
+
+`update_meta(path, key, value)` changes one `meta` row of a closed file in
+place (or deletes it for `std::nullopt`) without migrating or re-stamping, so
+an older file keeps its format version and meaning.
+
+.NET DateTime raw bits (`*_dt_raw`) have helpers in
+`<osession/net_datetime.hpp>`: `kTicksMask`, `kKindUtc`, `kUnixEpochTicks`,
+`kMaxTicks`, `ticks()`, `utc_raw()`, `utc_raw_from_unix_us()`.
+
+A `File` is thread-confined: it owns one SQLite connection and its prepared
+statements, and a transaction spans everything on that connection. Use it
+from one thread at a time; a caller sharing one across threads must serialize
+every call and every `begin_transaction()` … `commit()` span itself.
 
 `osession_round_trip` covers identity, exact statement correspondence, independent
 UTC/captured-clock round trips, legacy v1/v2/v3 event decoding, old-schema
-read-only defaults and writable migration with mixed old/new trace blobs.
+read-only defaults, migration with mixed old/new trace blobs, plan-hash
+compatibility, format-version refusal, strict trace decoding and `update_meta`.
+
+Transactions report SQLite errors; `rollback()` is available after failure.
+`checkpoint()` rejects active transactions, checks WAL truncation and switches
+to rollback-journal mode so a closed, published database remains standalone on
+read-only reopen. Busy readers and I/O failures are errors, not successful
+finalization. Close the file before copying or atomically publishing it.
+
+`File::open_read` (and `open_sqlite_read_only()` for raw SQLite readers) leaves no
+files beside the database. When no `-wal`, `-shm` or `-journal` exists, no other
+connection is active and the file is opened with SQLite's `immutable` URI flag,
+so even WAL-mode files from older writers create no sidecars. When sidecars
+exist (an active writer such as a running live capture, or another reader), a
+normal read-only open stays coherent with the writer's WAL. If the immutable
+form cannot be opened, the normal open is used. Readers never change the
+journal mode. Sidecars already left by earlier versions are not deleted: their
+owner cannot be proven absent.
 
 ### Result-set blobs (`statement_results.rows_blob`)
-Length-prefixed UTF-8 cells, row-major, miniz-deflated. `int32 -1` is reserved for NULL; writers don't emit it yet (NULL stored as empty string today).
+Length-prefixed UTF-8 cells, row-major, miniz-deflated. `int32 -1` is reserved for NULL; writers don't emit it yet (NULL stored as empty string today). A zero-row set stores a complete empty deflate stream, which reads back as no rows; corrupt streams still raise `osession::Error`.
 
 ## Build
 
@@ -116,11 +177,11 @@ target_link_libraries(myapp PRIVATE osession::osession)
 ```cpp
 #include <osession/osession.hpp>
 
-osession::File f("session.osession", osession::File::Mode::Write);
+auto f = osession::File::create("session.osession");
 f.begin_transaction();
 
-// Plan shape (deduped) + original XML.
-int64_t plan_id = f.add_plan(normalized_xml);
+// Plan shape (deduped from the raw XML) + original XML.
+int64_t plan_id = f.add_plan(original_xml);
 osession::PlanSnapshot snap{};
 snap.item = 1;
 snap.plan_id = plan_id;
@@ -152,10 +213,18 @@ f.add_object_name(1234567, "dbo.SomeProc");
 f.commit();
 ```
 
+A closed, published file can be changed in place without a migration or a
+journal-mode change, so it stays a standalone file:
+
+```cpp
+osession::update_meta(path, "key", std::optional<std::string>("value")); // nullopt deletes
+osession::update_index_analysis(path, item, index_analyzer_gz);          // waits up to 5 s for readers
+```
+
 ## Read API
 
 ```cpp
-osession::File f(path, osession::File::Mode::Read);
+const auto f = osession::File::open_read(path);
 for (auto& item : f.items()) {
     for (auto& stmt : f.statements(item.file_number)) { /* ... */ }
     for (auto& rt   : f.runtime  (item.file_number)) { /* ... */ }
@@ -167,9 +236,19 @@ for (auto& item : f.items()) {
 
 All readers accept an optional `statement_id` filter so a UI can fetch just the selected statement's data without scanning the whole item.
 
+To follow a file another connection is still writing (a live capture), read only what was added since the previous read:
+
+```cpp
+osession::ReadCursor cursor;                       // default: everything
+auto rows = f.read_appended(item, cursor);         // one consistent snapshot
+cursor = rows.cursor;                              // next read starts here
+```
+
+The cursor is the largest SQLite rowid read from each growing table. A statement written again for its `statement_id` comes back as a replacement row.
+
 ## Status
 
-Format 3. Files carry `format_version` in `meta` (`osession::kFormatVersion` in C++); see the migration rules above.
+Format 6. Files carry `format_version` in `meta` (`osession::kFormatVersion` in C++); see the migration rules above.
 
 ## License
 
